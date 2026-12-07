@@ -1,0 +1,170 @@
+import os, sqlite3, csv, io, random, time
+from functools import wraps
+from flask import Flask, request, jsonify, render_template, session, redirect, Response, send_file
+import qrcode
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "change-me-demo-secret")
+PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "presenter")
+DB = os.path.join(os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__))), "acqdis.db")
+NAMES = ["Alex Rivera","Jordan Blake","Casey Morgan","Taylor Brooks","Riley Chen","Morgan Hayes","Jamie Foster","Avery Quinn","Drew Sullivan","Parker Reed","Sam Delgado","Logan Pierce","Harper Wells","Quinn Navarro","Rowan Ellis","Skyler Dunn","Emerson Cole","Finley Marsh","Reese Alvarez","Sage Whitman"]
+PROPS = [f"GN-{1001+i}" for i in range(12)]
+OPT = {"type":["Single-family","Townhouse","Condominium","Multi-family"],
+ "condition":["Excellent","Good","Needs repairs","Major repairs"],
+ "occupancy":["Owner occupied","Tenant occupied","Vacant"],
+ "timeline":["Immediately","Within 30 days","Within 3 months","Flexible"],
+ "reason":["Relocation","Inherited property","Downsizing","Financial reasons","Other"],
+ "location":["Demo Area A","Demo Area B","Demo Area C","Demo Area D"],
+ "value":["Under $150,000","$150,000–$250,000","$250,000–$400,000","$400,000+"]}
+AGENTS = {1:("Agent 01","Single-family homes and townhouses"),2:("Agent 02","Properties needing repairs and major renovations"),
+          3:("Agent 03","Multi-family and investment properties"),4:("Agent 04","General acquisition and overflow")}
+
+def db():
+    c = sqlite3.connect(DB, timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); return c
+
+def init():
+    c = db()
+    c.executescript("""CREATE TABLE IF NOT EXISTS properties(property_id TEXT PRIMARY KEY, agent_id INT, explanation TEXT, first_app INT, sample INT DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY AUTOINCREMENT, homeowner, property_id, type, condition, occupancy, timeline, reason, location, value,
+      status, agent_id INT, explanation, duplicate_of INT, sample INT DEFAULT 0, created REAL);
+    CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, text, kind, sample INT DEFAULT 0);""")
+    c.close()
+init()
+
+def aid(i): return f"APP-{i:03d}"
+
+def choose(a, counts):
+    t, cond = a["type"], a["condition"]
+    q = []; why = {}
+    if t in ("Single-family","Townhouse"): q.append(1); why[1] = f"the property is a {t.lower()} and the agent specializes in single-family homes and townhouses"
+    if cond in ("Needs repairs","Major repairs"): q.append(2); why[2] = f"the property condition is '{cond.lower()}' and the agent specializes in renovation opportunities"
+    if t == "Multi-family": q.append(3); why[3] = "the property is multi-family and the agent specializes in multi-family and investment properties"
+    if not q: return 4, "Assigned to Agent 04 because no qualified specialist was available (property type: %s, condition: %s)." % (t, cond)
+    best = min(q, key=lambda x: (counts[x], x))
+    msg = f"Assigned to {AGENTS[best][0]} because {why[best]}."
+    if len(q) > 1:
+        msg += " Qualified specialists: " + ", ".join(f"{AGENTS[x][0]} ({counts[x]} active)" for x in q) + f". {AGENTS[best][0]} had the lowest active lead count" + (" (tie broken by lowest agent number)." if sum(counts[x]==counts[best] for x in q)>1 else ".")
+    return best, msg
+
+def process(d, sample=0):
+    c = db(); now = time.time()
+    def ev(t, k): c.execute("INSERT INTO events(ts,text,kind,sample) VALUES(?,?,?,?)", (now, t, k, sample))
+    try:
+        c.execute("BEGIN IMMEDIATE")  # serialises concurrent writers across processes
+        cur = c.execute("INSERT INTO applications(homeowner,property_id,type,condition,occupancy,timeline,reason,location,value,status,sample,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (d["homeowner"],d["property_id"],d["type"],d["condition"],d["occupancy"],d["timeline"],d["reason"],d["location"],d["value"],"Received",sample,now))
+        i = cur.lastrowid
+        ev(f"New homeowner application received: {aid(i)} from {d['homeowner']}", "received")
+        p = c.execute("SELECT * FROM properties WHERE property_id=?", (d["property_id"],)).fetchone()
+        if p:
+            ag = AGENTS[p["agent_id"]][0]
+            exp = f"Potential duplicate: Property ID {d['property_id']} already exists (original application {aid(p['first_app'])}, assigned to {ag}). Saved and linked to the existing record; no new lead created and {ag}'s workload is unchanged."
+            c.execute("UPDATE applications SET status='Potential duplicate',agent_id=?,explanation=?,duplicate_of=? WHERE id=?", (p["agent_id"], exp, p["first_app"], i))
+            ev(f"Potential duplicate detected: {aid(i)} matches {d['property_id']} (original {aid(p['first_app'])})", "duplicate")
+            out = dict(status="Potential duplicate", agent=ag, original=aid(p["first_app"]), explanation=exp)
+        else:
+            counts = {r[0]: r[1] for r in c.execute("SELECT agent_id,COUNT(*) FROM properties GROUP BY agent_id")}
+            counts = {k: counts.get(k, 0) for k in AGENTS}
+            a, exp = choose(d, counts)
+            c.execute("INSERT INTO properties VALUES(?,?,?,?,?)", (d["property_id"], a, exp, i, sample))
+            c.execute("UPDATE applications SET status='New lead',agent_id=?,explanation=? WHERE id=?", (a, exp, i))
+            ev(f"New property identified: {d['property_id']}", "property")
+            ev(f"Lead assigned to {AGENTS[a][0]}", "assigned"); ev("Assignment reason recorded", "reason")
+            out = dict(status="New lead", agent=AGENTS[a][0], explanation=exp)
+        c.execute("COMMIT")
+        out["application_id"] = aid(i); return out
+    except Exception:
+        c.execute("ROLLBACK") if c.in_transaction else None; raise
+    finally: c.close()
+
+def validate(d):
+    if d.get("homeowner") not in NAMES or d.get("property_id") not in PROPS: return False
+    return all(d.get(k) in OPT[k] for k in OPT)
+
+def auth(f):
+    @wraps(f)
+    def w(*a, **k):
+        if not session.get("ok"): return (jsonify(error="auth"), 401) if request.path.startswith("/api") else redirect("/login")
+        return f(*a, **k)
+    return w
+
+@app.route("/")
+def index(): return render_template("index.html", names=NAMES, props=PROPS, opt=OPT)
+
+@app.post("/api/apply")
+def apply():
+    d = request.get_json(silent=True) or {}
+    if not validate(d): return jsonify(error="Please complete all required fields."), 400
+    return jsonify(process(d))
+
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        if request.form.get("password") == PASSWORD: session["ok"] = True; return redirect("/dashboard")
+        return render_template("login.html", err=True)
+    return render_template("login.html", err=False)
+
+@app.route("/dashboard")
+@auth
+def dashboard(): return render_template("dashboard.html")
+
+@app.get("/api/state")
+@auth
+def state():
+    c = db()
+    apps = [dict(r, app_id=aid(r["id"]), original=aid(r["duplicate_of"]) if r["duplicate_of"] else None, agent=AGENTS[r["agent_id"]][0] if r["agent_id"] else "") for r in c.execute("SELECT * FROM applications ORDER BY id DESC")]
+    counts = {r[0]: r[1] for r in c.execute("SELECT agent_id,COUNT(*) FROM properties GROUP BY agent_id")}
+    tot = sum(counts.values())
+    agents = [dict(id=k, name=v[0], specialty=v[1], active=counts.get(k,0), pct=round(100*counts.get(k,0)/tot) if tot else 0,
+        properties=[r[0] for r in c.execute("SELECT property_id FROM properties WHERE agent_id=?", (k,))]) for k,v in AGENTS.items()]
+    ev = [dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 40")]
+    dups = [a for a in apps if a["status"] == "Potential duplicate"]
+    c.close()
+    return jsonify(apps=apps, agents=agents, events=ev, dups=dups, stats=dict(total=len(apps), unique=tot, duplicates=len(dups), assigned=tot, agents=4))
+
+@app.get("/api/export.csv")
+@auth
+def export():
+    c = db(); o = io.StringIO(); w = csv.writer(o)
+    w.writerow(["Application ID","Homeowner","Property ID","Type","Condition","Occupancy","Timeline","Reason","Location","Value","Status","Agent","Explanation","Sample"])
+    for r in c.execute("SELECT * FROM applications ORDER BY id"):
+        w.writerow([aid(r["id"]),r["homeowner"],r["property_id"],r["type"],r["condition"],r["occupancy"],r["timeline"],r["reason"],r["location"],r["value"],r["status"],AGENTS[r["agent_id"]][0] if r["agent_id"] else "",r["explanation"],"sample" if r["sample"] else "live"])
+    return Response(o.getvalue(), mimetype="text/csv", headers={"Content-Disposition":"attachment; filename=applications.csv"})
+
+@app.post("/api/reset")
+@auth
+def reset():
+    c = db()
+    for t in ("applications","properties","events"): c.execute(f"DELETE FROM {t}")
+    c.execute("DELETE FROM sqlite_sequence"); c.close(); return jsonify(ok=True)
+
+@app.post("/api/sample")
+@auth
+def sample():
+    r = random.Random(); pool = PROPS[:]
+    for n in range(20):
+        pid = r.choice(pool[:8]) if n % 3 == 2 else pool[n % 12]
+        process(dict(homeowner=r.choice(NAMES), property_id=pid, **{k: r.choice(v) for k, v in OPT.items()}), sample=1)
+    return jsonify(ok=True)
+
+@app.delete("/api/sample")
+@auth
+def clear_sample():
+    c = db(); c.execute("BEGIN IMMEDIATE")
+    for t in ("applications","properties","events"): c.execute(f"DELETE FROM {t} WHERE sample=1")
+    c.execute("COMMIT"); c.close(); return jsonify(ok=True)
+
+def public_url(): return os.environ.get("PUBLIC_URL") or request.host_url.rstrip("/") + "/"
+
+@app.get("/qr.png")
+def qr_png():
+    img = qrcode.make(request.args.get("url") or public_url(), box_size=14, border=3)
+    b = io.BytesIO(); img.save(b, "PNG"); b.seek(0)
+    return send_file(b, mimetype="image/png", download_name="goodneighbor-qr.png", as_attachment=bool(request.args.get("dl")))
+
+@app.get("/qr")
+def qr_page():
+    return f'<body style="font-family:sans-serif;text-align:center;padding:30px"><h2>Scan to apply</h2><img src="/qr.png" width="320"><p>{public_url()}</p><a href="/qr.png?dl=1">Download PNG</a></body>'
+
+if __name__ == "__main__": app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
