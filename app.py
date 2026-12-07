@@ -6,7 +6,6 @@ import qrcode
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-demo-secret")
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "presenter")
-DB = os.path.join(os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__))), "acqdis.db")
 NAMES = ["Alex Rivera","Jordan Blake","Casey Morgan","Taylor Brooks","Riley Chen","Morgan Hayes","Jamie Foster","Avery Quinn","Drew Sullivan","Parker Reed","Sam Delgado","Logan Pierce","Harper Wells","Quinn Navarro","Rowan Ellis","Skyler Dunn","Emerson Cole","Finley Marsh","Reese Alvarez","Sage Whitman"]
 PROPS = [f"GN-{1001+i}" for i in range(12)]
 OPT = {"type":["Single-family","Townhouse","Condominium","Multi-family"],
@@ -18,17 +17,64 @@ OPT = {"type":["Single-family","Townhouse","Condominium","Multi-family"],
  "value":["Under $150,000","$150,000–$250,000","$250,000–$400,000","$400,000+"]}
 AGENTS = {1:("Agent 01","Single-family homes and townhouses"),2:("Agent 02","Properties needing repairs and major renovations"),
           3:("Agent 03","Multi-family and investment properties"),4:("Agent 04","General acquisition and overflow")}
+DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+try: os.makedirs(DATA_DIR, exist_ok=True)
+except OSError:
+    DATA_DIR = os.path.dirname(os.path.abspath(__file__)); print("WARNING: DATA_DIR unavailable; data will not persist")
+DB = os.path.join(DATA_DIR, "acqdis.db")
+DATABASE_URL = os.environ.get("DATABASE_URL")  # if set, use Postgres (e.g. free Neon); otherwise SQLite
 
-def db():
-    c = sqlite3.connect(DB, timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL"); return c
+class R(dict):
+    def __getitem__(s, k): return list(s.values())[k] if isinstance(k, int) else dict.__getitem__(s, k)
+class Cur:
+    def __init__(s, cur): s.c = cur; s.lastrowid = None
+    def _rows(s, rows):
+        cols = [d[0] for d in s.c.description] if s.c.description else []
+        return [R(zip(cols, r)) for r in rows]
+    def fetchone(s):
+        r = s.c.fetchone(); return s._rows([r])[0] if r is not None else None
+    def fetchall(s): return s._rows(s.c.fetchall())
+    def __iter__(s): return iter(s.fetchall())
+class Conn:
+    def __init__(s):
+        s.pg = bool(DATABASE_URL); s.tx = False
+        if s.pg:
+            import pg8000.dbapi as p; from urllib.parse import urlparse, unquote
+            u = urlparse(DATABASE_URL); local = u.hostname in ("localhost", "127.0.0.1")
+            s.c = p.connect(user=unquote(u.username), password=unquote(u.password or ""), host=u.hostname, port=u.port or 5432,
+                            database=u.path.lstrip("/"), ssl_context=None if local else True)
+            s.c.autocommit = True
+        else:
+            s.c = sqlite3.connect(DB, timeout=30, isolation_level=None); s.c.row_factory = sqlite3.Row
+            s.c.execute("PRAGMA journal_mode=WAL")
+    def execute(s, sql, a=()):
+        if not s.pg: return s.c.execute(sql, a)
+        ret = sql.strip().upper().startswith("INSERT INTO APPLICATIONS")
+        cur = s.c.cursor(); cur.execute(sql.replace("?", "%s") + (" RETURNING id" if ret else ""), a)
+        w = Cur(cur)
+        if ret: w.lastrowid = cur.fetchone()[0]
+        return w
+    def begin(s):
+        s.execute("BEGIN" if s.pg else "BEGIN IMMEDIATE"); s.tx = True
+        if s.pg: s.execute("SELECT pg_advisory_xact_lock(436)").fetchall()  # serialises writers
+    def commit(s): s.execute("COMMIT"); s.tx = False
+    def rollback(s):
+        if s.tx: s.execute("ROLLBACK"); s.tx = False
+    def reset_ids(s):
+        if s.pg:
+            for t in ("applications", "events"): s.execute(f"ALTER SEQUENCE {t}_id_seq RESTART")
+        else: s.execute("DELETE FROM sqlite_sequence")
+    def close(s): s.c.close()
+
+def db(): return Conn()
 
 def init():
-    c = db()
-    c.executescript("""CREATE TABLE IF NOT EXISTS properties(property_id TEXT PRIMARY KEY, agent_id INT, explanation TEXT, first_app INT, sample INT DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY AUTOINCREMENT, homeowner, property_id, type, condition, occupancy, timeline, reason, location, value,
-      status, agent_id INT, explanation, duplicate_of INT, sample INT DEFAULT 0, created REAL);
-    CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, text, kind, sample INT DEFAULT 0);""")
+    c = db(); pk = "SERIAL PRIMARY KEY" if c.pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    if c.pg: c.execute("SELECT pg_advisory_lock(437)").fetchall()
+    for q in ["CREATE TABLE IF NOT EXISTS properties(property_id TEXT PRIMARY KEY, agent_id INT, explanation TEXT, first_app INT, sample INT DEFAULT 0)",
+      f"CREATE TABLE IF NOT EXISTS applications(id {pk}, homeowner TEXT, property_id TEXT, type TEXT, condition TEXT, occupancy TEXT, timeline TEXT, reason TEXT, location TEXT, value TEXT, status TEXT, agent_id INT, explanation TEXT, duplicate_of INT, sample INT DEFAULT 0, created DOUBLE PRECISION)",
+      f"CREATE TABLE IF NOT EXISTS events(id {pk}, ts DOUBLE PRECISION, text TEXT, kind TEXT, sample INT DEFAULT 0)"]: c.execute(q)
+    if c.pg: c.execute("SELECT pg_advisory_unlock(437)").fetchall()
     c.close()
 init()
 
@@ -51,7 +97,7 @@ def process(d, sample=0):
     c = db(); now = time.time()
     def ev(t, k): c.execute("INSERT INTO events(ts,text,kind,sample) VALUES(?,?,?,?)", (now, t, k, sample))
     try:
-        c.execute("BEGIN IMMEDIATE")  # serialises concurrent writers across processes
+        c.begin()  # serialises concurrent writers across processes
         cur = c.execute("INSERT INTO applications(homeowner,property_id,type,condition,occupancy,timeline,reason,location,value,status,sample,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (d["homeowner"],d["property_id"],d["type"],d["condition"],d["occupancy"],d["timeline"],d["reason"],d["location"],d["value"],"Received",sample,now))
         i = cur.lastrowid
@@ -72,10 +118,10 @@ def process(d, sample=0):
             ev(f"New property identified: {d['property_id']}", "property")
             ev(f"Lead assigned to {AGENTS[a][0]}", "assigned"); ev("Assignment reason recorded", "reason")
             out = dict(status="New lead", agent=AGENTS[a][0], explanation=exp)
-        c.execute("COMMIT")
+        c.commit()
         out["application_id"] = aid(i); return out
     except Exception:
-        c.execute("ROLLBACK") if c.in_transaction else None; raise
+        c.rollback(); raise
     finally: c.close()
 
 def validate(d):
@@ -137,7 +183,7 @@ def export():
 def reset():
     c = db()
     for t in ("applications","properties","events"): c.execute(f"DELETE FROM {t}")
-    c.execute("DELETE FROM sqlite_sequence"); c.close(); return jsonify(ok=True)
+    c.reset_ids(); c.close(); return jsonify(ok=True)
 
 @app.post("/api/sample")
 @auth
@@ -151,9 +197,9 @@ def sample():
 @app.delete("/api/sample")
 @auth
 def clear_sample():
-    c = db(); c.execute("BEGIN IMMEDIATE")
+    c = db(); c.begin()
     for t in ("applications","properties","events"): c.execute(f"DELETE FROM {t} WHERE sample=1")
-    c.execute("COMMIT"); c.close(); return jsonify(ok=True)
+    c.commit(); c.close(); return jsonify(ok=True)
 
 def public_url(): return os.environ.get("PUBLIC_URL") or request.host_url.rstrip("/") + "/"
 
