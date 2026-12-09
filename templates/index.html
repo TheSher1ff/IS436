@@ -6,7 +6,7 @@ label{display:block;margin:16px 0 6px;font-size:.85rem;font-weight:600;color:#d4
 button{width:100%;margin-top:22px;padding:15px;border:0;border-radius:12px;background:#f152f5;color:#1a0620;font-size:1.05rem;font-weight:800;cursor:pointer}button:disabled{opacity:.6}.err{color:#fb7185;margin:10px 0 0}
 #res{display:none;margin-top:18px;background:#141416;border:1px solid #f152f5;border-radius:18px;padding:20px}#res.dup{border-color:#fbbf24}</style></head><body><div class="w">
 <div class="logo">GOOD <span>NEIGHBOR</span> HOME BUYERS</div><h1>Thinking About Selling Your Home?</h1><p class="s">We make selling your property simple. Tell us a little about your home and our team will connect you with the right acquisition specialist.</p>
-<form id="f"><div class="n">This is a fictional demonstration application. Please do not submit real personal information.</div><div id="fields"></div><p class="err" id="er"></p><button id="go">Submit Application</button></form><div id="res"></div></div>
+<form id="f"><div class="n">Take your time to avoid making mistakes.</div><div id="fields"></div><p class="err" id="er"></p><button id="go">Submit Application</button></form><div id="res"></div></div>
 <script>
 const D={opt:{{opt|tojson}}};const F=[["name","Homeowner name"],["phone","Phone number"],["email","Email address"],["location","Property location"],["source","How did you hear about us?"],["timeline","Selling timeline"]];
 fields.innerHTML=F.map(([k,l])=>`<label>${l} *</label><select id="${k}"><option value="">Select…</option>${D.opt[k].map(x=>`<option>${x}</option>`).join("")}</select>`).join("");
